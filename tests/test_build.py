@@ -153,6 +153,42 @@ def test_intltool_checks_run_for_an_sdist(
     assert ran == ["identify_left_out", "regenerate_template", "show_report"]
 
 
+@pytest.mark.usefixtures("fake_run")
+def test_an_out_of_date_list_stops_the_template_being_regenerated(
+    make_hook, project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The check comes first so that POTFILES.in is corrected before the template is
+    # rebuilt, rather than a template missing strings going out looking current
+    hook = make_hook(
+        {
+            "locale-directory": "locale",
+            "identify-left-out": True,
+            "regenerate-template": True,
+        },
+        root=project,
+        target_name="sdist",
+    )
+    ran: list[str] = []
+    monkeypatch.setattr(hook, "identify_left_out", left_out_failure(ran))
+    monkeypatch.setattr(hook, "regenerate_template", record(ran, "regenerate_template"))
+
+    with pytest.raises(GettextError, match="out of date"):
+        hook.do_work({"artifacts": []})
+
+    assert ran == ["identify_left_out"]
+
+
+def left_out_failure(ran: list[str]) -> Callable[[], None]:
+    """Record that the check ran, then fail it as the plug-in does."""
+
+    def stub() -> None:
+        ran.append("identify_left_out")
+        message = "The translation template is out of date."
+        raise GettextError(message)
+
+    return stub
+
+
 INTLTOOL_CHECKS = ("identify_left_out", "regenerate_template", "show_report")
 
 

@@ -33,11 +33,65 @@ class GettextBuildHook(BuildHookInterface):
         ".desktop": "-d",
     }
 
+    # The verbosity at which the build asks to see progress, which is also the level
+    # at which the gettext utilities are asked for their own
+    PROGRESS_VERBOSITY: ClassVar[int] = 2
+
+    # do_work() acts on these only for the sdist target, so a table that is not
+    # configured for sdist enables them to no effect
+    SDIST_ONLY_OPTIONS: ClassVar[tuple[str, ...]] = (
+        "identify-left-out",
+        "regenerate-template",
+        "show-report",
+    )
+
     _po_mo_pairs: list[tuple[Path, str]] | None = None
     _translated_file_pairs: list[tuple[Path, str]] | None = None
 
     def config_name(self) -> str:
         return f"[tool.hatch.build.hooks.{self.PLUGIN_NAME}]"
+
+    @property
+    def verbose(self) -> bool:
+        """
+        :return: whether the build is running at the verbosity at which this plug-in
+         reports its own progress, which is also the verbosity at which the gettext
+         utilities are asked for theirs and where that progress is passed on
+        """
+
+        return self.app.verbosity >= self.PROGRESS_VERBOSITY
+
+    def intltool_update_command(self, *arguments: str) -> list[str]:
+        """
+        Assemble a command line for the GNU gettext utility intltool-update.
+
+        :param arguments: the operation to run followed by its own options
+        :return: the argv list, asking the utility for progress in a verbose build
+        """
+
+        progress = ["-x"] if self.verbose else []
+        return ["intltool-update", *progress, *arguments]
+
+    def pass_on_progress(self, process: subprocess.CompletedProcess[str]) -> None:
+        """
+        Show what a gettext utility reported while it worked.
+
+        The utilities do not agree on the stream they use: intltool-update and
+        intltool-merge write to standard output, while msgfmt puts both its statistics
+        and its warnings on standard error. Both streams are passed on, except that a
+        failed run reports its standard error through the error raised for it instead.
+
+        This is shown at the same level at which intltool_update_command() asks that
+        utility for progress, so one condition governs both.
+
+        :param process: the completed run whose output to pass on
+        """
+
+        streams = [process.stdout, "" if process.returncode else process.stderr]
+        for stream in streams:
+            shown = (stream or "").strip()
+            if shown:
+                self.console_output(shown, level=self.PROGRESS_VERBOSITY, verbatim=True)
 
     @staticmethod
     def _failure_output(process: subprocess.CompletedProcess[str]) -> str:
@@ -55,12 +109,17 @@ class GettextBuildHook(BuildHookInterface):
         """
         Compile po-file to mo-file using the GNU gettext utility msgfmt
 
+        A verbose build asks for per-file statistics, which msgfmt writes to standard
+        output in place of its usual silence, and that line is passed on.
+
         :param po_file: the full path to the po file
         :param mo_file: the full path to the mo file
         """
 
-        cmd = ["msgfmt", f"--output-file={mo_file}", str(po_file)]
+        statistics = ["--statistics"] if self.verbose else []
+        cmd = ["msgfmt", *statistics, f"--output-file={mo_file}", str(po_file)]
         process = subprocess.run(cmd, check=False, text=True, capture_output=True)
+        self.pass_on_progress(process)
         if process.returncode:
             message = f"Error while invoking msgfmt:\n{self._failure_output(process)}"
             raise GettextError(message)
@@ -70,6 +129,9 @@ class GettextBuildHook(BuildHookInterface):
     ) -> None:
         """
         Translate a .desktop or .xml file using the GNU gettext utility intltool-merge
+
+        The utility has no option to ask for more, only one to ask for less, so a
+        verbose build passes on the line it already writes for every output file.
 
         :param po_dir: directory containing the po files
         :param in_file: the full path to the .desktop.in or .xml.in file
@@ -86,6 +148,7 @@ class GettextBuildHook(BuildHookInterface):
             str(translated_file),
         ]
         process = subprocess.run(cmd, check=False, text=True, capture_output=True)
+        self.pass_on_progress(process)
         if process.returncode:
             message = (
                 f"Error while invoking intltool-merge:\n{self._failure_output(process)}"
@@ -214,6 +277,72 @@ class GettextBuildHook(BuildHookInterface):
             raise ValueError(message)
 
         self._gtb_files = self.config.get("files")
+        self.validate_sdist_only_options()
+
+    def sdist_hook_config(self) -> dict[str, Any] | None:
+        """
+        The hook configuration table an sdist build of the project would use.
+
+        Hatchling picks a hook's table by replacing rather than merging, so a
+        per-target table hides the global one completely.
+
+        :return: that table, or None if the plug-in is not configured for sdist
+        :raises AttributeError: if the build configuration cannot be traversed
+        """
+
+        build: dict[str, Any] = self.metadata.hatch.build_config
+        for target_table in (build.get("targets", {}).get("sdist", {}), build):
+            config = target_table.get("hooks", {}).get(self.PLUGIN_NAME)
+            if isinstance(config, dict):
+                return config
+
+        return None
+
+    def validate_sdist_only_options(self) -> None:
+        """
+        Report a configuration that can never take effect.
+
+        The intltool-update options are acted on only while building a source
+        distribution, and Hatchling instantiates a build hook only for the targets
+        whose tables name it. An sdist-only option in a table that no sdist build
+        uses therefore has nothing to act on, and this check names it.
+
+        Metadata that exposes no build configuration is left alone, so an
+        unexpected layout cannot fail a build that works.
+
+        :raises ValueError: if an sdist-only option is enabled with no sdist build
+        """
+
+        if self.target_name == "sdist":
+            return
+
+        enabled = [
+            option for option in self.SDIST_ONLY_OPTIONS if self.config.get(option)
+        ]
+        if not enabled:
+            return
+
+        try:
+            sdist_config = self.sdist_hook_config() or {}
+        except AttributeError:
+            return
+
+        inert = [option for option in enabled if not sdist_config.get(option)]
+        if not inert:
+            return
+
+        rendered = ", ".join(f'"{option}"' for option in inert)
+        plural = "option" if len(inert) == 1 else "options"
+        message = (
+            f"The {plural} {rendered} cannot take effect: this plug-in acts on them "
+            f"only while building a source distribution, and it is configured for the "
+            f'"{self.target_name}" build but not for the sdist target. Name '
+            '"gettext" in "[tool.hatch.build.hooks]" for it to apply to every '
+            'target, or add a "gettext" table under '
+            f'"[tool.hatch.build.targets.sdist.hooks]" listing {rendered}. A '
+            "per-target table replaces the global one rather than adding to it."
+        )
+        raise ValueError(message)
 
     def po_mo_pairs(self) -> list[tuple[Path, str]]:
         """
@@ -327,33 +456,149 @@ class GettextBuildHook(BuildHookInterface):
             self._translate_file(self._po_dir, in_file, path_to_translate)
 
     def identify_left_out(self) -> None:
-        cmd = ["intltool-update", "-m"]
-        p = subprocess.run(
-            cmd,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            cwd=self._po_dir,
+        """
+        Search for translation sources that POTFILES.in omits, and for the entries it
+        lists whose file has gone, using the GNU gettext utility intltool-update.
+
+        The utility reports what it finds by writing a missing file and a notexist file
+        into the po directory, and exits with status 0 whether or not it found anything,
+        so those files are the only dependable signal. Both are removed before the
+        utility runs, which is what lets their presence afterwards mean that this run
+        found something. If the utility fails instead, the contents are put back, so the
+        po directory is left as it was found.
+
+        :raises GettextError: if intltool-update fails, or names files to correct
+        """
+
+        reports = (self._po_dir / "missing", self._po_dir / "notexist")
+        previous = [
+            report.read_bytes() if report.is_file() else None for report in reports
+        ]
+        for report in reports:
+            report.unlink(missing_ok=True)
+
+        cmd = self.intltool_update_command("-m")
+        process = subprocess.run(
+            cmd, check=False, text=True, capture_output=True, cwd=self._po_dir
         )
-        if p.stdout:
-            self.console_output(p.stdout, level=0, style=self._style_level_error)
-            message = "Files missing from translation template"
-            raise ValueError(message)
+        self.pass_on_progress(process)
+        if process.returncode:
+            for report, contents in zip(reports, previous, strict=True):
+                if contents is None:
+                    report.unlink(missing_ok=True)
+                else:
+                    report.write_bytes(contents)
+            message = (
+                "Error while invoking intltool-update, and the po directory was left "
+                f"as found:\n{self._failure_output(process)}"
+            )
+            raise GettextError(message)
+
+        corrections = {
+            "missing": "POTFILES.in does not list these files, which contain "
+            "translatable strings, so add them:",
+            "notexist": "POTFILES.in lists these files, which no longer exist, so "
+            "remove them:",
+        }
+        findings: list[str] = []
+        for report in reports:
+            if not report.is_file():
+                continue
+            entries = [
+                line.strip()
+                for line in report.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if not entries:
+                continue
+            # Paths stay flush left, without indentation, so a block can be copied
+            # straight into a shell command or appended to POTFILES.in
+            listed = "\n".join(entries)
+            findings.append(f"{corrections[report.stem]}\n{listed}\nReport: {report}")
+
+        if findings:
+            message = "The translation template is out of date.\n\n" + "\n\n".join(
+                findings
+            )
+            raise GettextError(message)
+
+        self.console_output(
+            "POTFILES.in lists every translatable file",
+            level=2,
+            style=self._style_level_debug,
+        )
 
     def regenerate_template(self) -> None:
-        cmd = ["intltool-update", "-p", "-g", self._i18n_name]
+        """
+        Regenerate the .pot template using the GNU gettext utility intltool-update.
+
+        intltool-update deletes the template before it invokes xgettext, so the
+        previous contents are restored whenever the utility reports a failure and
+        the po directory is left as found. Those contents are held in memory
+        rather than in a backup file, because intltool-update and msgfmt collect
+        the templates they find in the po directory.
+
+        :raises GettextError: if intltool-update reports a failure
+        """
+
+        cmd = self.intltool_update_command("-p", "-g", self._i18n_name)
         self.console_output(
             "Regenerating .pot template", level=2, style=self._style_level_debug
         )
-        subprocess.run(cmd, check=True, cwd=self._po_dir)
+        template = self._po_dir / f"{self._i18n_name}.pot"
+        previous = template.read_bytes() if template.is_file() else None
+        process = subprocess.run(
+            cmd, check=False, text=True, capture_output=True, cwd=self._po_dir
+        )
+        self.pass_on_progress(process)
+        if process.returncode:
+            if previous is None:
+                template.unlink(missing_ok=True)
+            else:
+                template.write_bytes(previous)
+            message = (
+                "Error while invoking intltool-update, and the po directory was left "
+                f"as found:\n{self._failure_output(process)}"
+            )
+            raise GettextError(message)
 
     def show_report(self) -> None:
-        cmd = ["intltool-update", "-r", "-g", self._i18n_name]
+        """
+        Display a status report for all translations using the GNU gettext utility
+        intltool-update.
+
+        The report is the whole point of the call, so it is left on the build's own
+        standard output: capturing it and printing it through the console would
+        reformat it, and gating it on verbosity would hide it. Nothing is captured, so
+        the utility's own progress needs passing on here either. Only the exit status
+        is examined.
+
+        :raises GettextError: if intltool-update reports a failure
+        """
+
+        cmd = self.intltool_update_command("-r", "-g", self._i18n_name)
         self.console_output("Generating report", level=2, style=self._style_level_debug)
-        subprocess.run(cmd, check=True, cwd=self._po_dir)
+        process = subprocess.run(cmd, check=False, cwd=self._po_dir)
+        if process.returncode:
+            message = (
+                "Error while invoking intltool-update, which reported exit status "
+                f"{process.returncode} and wrote its diagnostics above"
+            )
+            raise GettextError(message)
 
     def do_work(self, build_data: dict[str, Any]) -> None:
+        """
+        Do the configured gettext work for the target being built.
+
+        The left-out check runs before the template is regenerated, and that order is
+        deliberate. The template is assembled from POTFILES.in, so regenerating it from
+        a list that disagrees with the tree produces an incomplete template, and an
+        incomplete template looks current to whoever translates against it. The build
+        stops instead and leaves the existing template alone until the list is fixed.
+
+        :param build_data: see Hatch documentation for details
+        """
+
         self.load_gettextbuild_config()
 
         if self.target_name == "sdist":
@@ -382,9 +627,27 @@ class GettextBuildHook(BuildHookInterface):
         self._style_level_info = "bold"
         self._style_level_debug = "bold"
 
-    def console_output(self, message: str, level: int = 0, style: str = "") -> None:
+    def console_output(
+        self, message: str, level: int = 0, style: str = "", *, verbatim: bool = False
+    ) -> None:
+        """
+        :param message: the text to show
+        :param level: the verbosity at which the build asks to see it
+        :param style: the console style to apply
+        :param verbatim: report text from a gettext utility exactly as it was written
+        """
+
         if self.app.verbosity < level:
             return
+
+        if verbatim:
+            # The console interprets markup, highlights punctuation and wraps lines,
+            # all of which would change what the utility actually said
+            self.console.print(
+                message, style=style, markup=False, highlight=False, soft_wrap=True
+            )
+            return
+
         self.console.print(message, style=style)
 
     def initialize(
