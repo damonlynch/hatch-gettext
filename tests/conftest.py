@@ -43,6 +43,7 @@ class FakeRun:
         self.returncode = 0
         self.stdout = ""
         self.stderr = ""
+        self.on_call: Callable[[], None] | None = None
 
     def fail(self, stdout: str = "", stderr: str = "") -> None:
         self.returncode = 1
@@ -51,6 +52,10 @@ class FakeRun:
 
     def __call__(self, cmd: list[str] | str, **kwargs: Any) -> SimpleNamespace:
         self.calls.append((cmd, kwargs))
+        # Lets a test reproduce a utility that writes, moves or deletes files as
+        # it runs, which is how intltool-update destroys the template it failures on
+        if self.on_call is not None:
+            self.on_call()
         return SimpleNamespace(
             returncode=self.returncode, stdout=self.stdout, stderr=self.stderr
         )
@@ -94,12 +99,24 @@ def make_hook(tmp_path: Path) -> Callable[..., GettextBuildHook]:
         root: Path | str | None = None,
         target_name: str = "wheel",
         verbosity: int = 0,
+        build_config: dict[str, Any] | None = None,
+        metadata: Any | None = None,
     ) -> GettextBuildHook:
+        hook_config = {} if config is None else config
+        if build_config is None:
+            # The arrangement the documentation describes: one table naming the
+            # options for every target, so an sdist build acts on them too
+            build_config = {"hooks": {GettextBuildHook.PLUGIN_NAME: hook_config}}
+        if metadata is None:
+            metadata = SimpleNamespace(
+                name=project_name,
+                hatch=SimpleNamespace(build_config=build_config),
+            )
         hook = GettextBuildHook(
             root=str(tmp_path if root is None else root),
-            config={} if config is None else config,
+            config=hook_config,
             build_config=None,
-            metadata=SimpleNamespace(name=project_name),
+            metadata=metadata,
             directory="",
             target_name=target_name,
             app=SimpleNamespace(verbosity=verbosity),

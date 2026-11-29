@@ -25,7 +25,9 @@ This provides a [build hook](https://hatch.pypa.io/latest/config/build/#build-ho
     * [Identifying left out files using intltool-update](#identifying-left-out-files-using-intltool-update)
     * [Regenerating the .pot template using intltool-update](#regenerating-the-pot-template-using-intltool-update)
     * [Displaying a status report using intltool-update](#displaying-a-status-report-using-intltool-update)
+    * [Why those three options apply only to source distribution builds](#why-those-three-options-apply-only-to-source-distribution-builds)
     * [Translating files using intltool-merge](#translating-files-using-intltool-merge)
+    * [Progress in a verbose build](#progress-in-a-verbose-build)
   * [Cleaning output files](#cleaning-output-files)
   * [Running tests](#running-tests)
   * [Related Hatch plugin](#related-hatch-plugin)
@@ -48,10 +50,10 @@ build-backend = "hatchling.build"
 
 ### Skipping Platforms
 
-This plugin may make less sense some platforms, e.g. Windows. To skip running this plugin on specific platforms use values from `sys.platform` in the configuration option `skip-platforms`, e.g.:
+This plugin may make less sense on some platforms, e.g. Windows. To skip running this plugin on specific platforms use values from `sys.platform` in the configuration option `skip-platforms`, e.g.:
 
 ```toml
-[tool.hatch.build.hooks.argparse-manpage]
+[tool.hatch.build.hooks.gettext]
 skip-platforms = ["win32", "cygwin"]
 ```
 
@@ -79,13 +81,19 @@ If `i18n-name` is not specified, the `name` in `[project]` in the `pyproject.tom
 
 ### Identifying left out files using intltool-update
 
-With every source distribution (sdist) build, to search for left out files, which should have been listed in `POTFILES.in` or `POTFILES.skip`, set `identify-left-out` to true (the default value is false):
+With every source distribution (sdist) build, to search for left out files — those that should have been listed in `POTFILES.in` or `POTFILES.skip` — set `identify-left-out` to true (the default value is false):
 
 ```toml
 [tool.hatch.build.hooks.gettext]
 locale-directory = "src/myproject/locale"
 identify-left-out = true
 ```
+
+The utility writes two lists into the po directory: `missing` holds the files that contain translatable strings but are absent from `POTFILES.in`, and `notexist` holds the entries in `POTFILES.in` whose file has gone. When either one is written the build stops, and the error names every file, says whether to add it to `POTFILES.in` or remove it, and gives the absolute path of the report it came from, because `intltool-update` itself only says the report was written "in the current directory". Both reports are removed before the check runs, so a build that passes leaves nothing behind from an earlier one.
+
+Note that `intltool-update -m` exits with status 0 whether or not it found anything, and writes its findings to standard error. That is why the two report files, and not the exit status or the output, determine the outcome of running `intltool-update`.
+
+When either report is written the build stops there, so `regenerate-template` (see next section) does not run in that build. That is deliberate: `xgettext` assembles the template from `POTFILES.in`, so a template regenerated from a list that disagrees with the tree is incomplete, and an incomplete template looks current to whoever translates against it. Fix `POTFILES.in` and rebuild.
 
 ### Regenerating the .pot template using intltool-update
 
@@ -107,6 +115,27 @@ locale-directory = "src/myproject/locale"
 show-report = true
 ```
 
+### Why those three options apply only to source distribution builds
+
+`identify-left-out`, `regenerate-template` and `show-report` change or report on the files
+in the po directory instead of contributing part of an artifact, which is why they are acted
+on only while a source distribution is built. A wheel is built by continuous integration, by
+distribution packagers and by anyone installing the project from source, and none of them
+should find a translation template rewritten in their tree, or their build stopped over a
+`POTFILES.in` they had no hand in.
+
+Hatch instantiates a build hook only for the targets whose tables name it, so listing this
+plugin under `[tool.hatch.build.targets.wheel.hooks]` leaves those three options with nothing
+to act on. That is now reported as an error rather than ignored. Name the plugin in
+`[tool.hatch.build.hooks]` for every target to see it, as the examples above do, or in
+`[tool.hatch.build.targets.sdist.hooks]` for the source distribution alone. Note that a
+per-target table replaces the global one rather than adding to it, so the options have to be
+listed in whichever table the sdist build uses.
+
+A failed `intltool-update` run deletes the template it was regenerating. This plugin keeps the
+previous contents and restores them when the utility fails, so the po directory is left exactly
+as it was found.
+
 ### Translating files using intltool-merge
 
 This plugin allows for but does not mandate translating `.xml` and `.desktop` files using `intltool-merge`. Using `[tool.hatch.build.hooks.gettext.files]`, specify the destination directories for the translated files using keys, and arrays of source files as values. For example:
@@ -117,6 +146,18 @@ This plugin allows for but does not mandate translating `.xml` and `.desktop` fi
 "share/solid/actions" = ["data/kde/net.myproject.desktop.in"]
 "share/metainfo" = ["data/net.myproject.metainfo.xml.in"]
 ```
+
+### Progress in a verbose build
+
+A build run with `hatch -vv` asks each gettext utility for what it knows and passes it on unchanged, so the output shows what the utility did rather than only the plugin's line for it.
+
+For `intltool-update` that means lines such as `Building myproject.pot...`, the complete `Running xgettext ...` command, and `Wrote myproject.pot`. The status report needs nothing passed on, because its output goes straight to the build and is never captured.
+
+`msgfmt` is asked for `--statistics`, which reports per catalogue how many messages are translated, fuzzy and untranslated, as `164 translated messages, 649 untranslated messages.` That is the only place you see it without running the utility yourself, and it is how a language that has fallen behind shows up.
+
+`intltool-merge` has no option to ask for more, only `-q` to say less, so what it already writes — `Merging translations into net.myproject.desktop.` — is passed on. Note that the utilities do not agree on the stream they use: `msgfmt` reports on standard error while the other two use standard output, so both are collected.
+
+All of it appears at `-vv`, not at `-v`, because that is the level at which the plugin reports its own progress. A build without `-vv` stays as quiet as it was.
 
 ## Cleaning output files
 
